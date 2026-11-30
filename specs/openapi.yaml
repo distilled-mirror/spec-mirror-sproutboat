@@ -130,25 +130,33 @@ info:
 
     ## Deploy flow
 
-    This is the order the CLI calls the routes for `sproutboat deploy` (source build, the default):
+    This is the order the CLI calls the routes for `sproutboat deploy`. The Cloud takes what a Cloudflare script upload
+    carries (the built modules and the metadata of their bindings), so a tool that already built its Worker needs no CLI:
 
     1. `GET /v1/whoami` for the team slug, once, to name the route `<project>.<slug>.sproutboat.app`.
     2. `GET /v1/apps` (only when the app binds other apps as services) and `GET /v1/apps/{project}` (404 means a new app).
     3. If the app has static assets: `POST /v1/assets/missing`, `PUT /v1/assets/blobs/{sha256}` for each missing one,
        `PUT /v1/assets/manifests/{sha256}`. The manifest's digest is its `assets_manifest_ref` (`assets/<sha256>`).
-    4. `POST /v1/sources/missing`, then `PUT /v1/sources/{sha256}` if the source is missing. The source is the app's
-       **generated JavaScript**, a single UTF-8 file of at most 8 MiB that the CLI produces (`sproutboat build
-       --standalone --emit-only` prints its path). The API has no way to build from your own TypeScript.
-    5. `POST /v1/apps/{project}/builds` with `{source_sha256, kind: "generated", build, spec}`. The `spec` carries the
-       routes (`hosts_patch`), `assets_manifest_ref`, `bindings`, `crons`, `queue_consumers` and `services`.
-       **This is how a team creates or updates an app**; there is no separate create call. Secrets are not allowed in
-       a build's `spec` (it is stored in plain text).
+    4. `POST /v1/sources/missing`, then `PUT /v1/sources/{sha256}` for each module that is missing. The modules are
+       your **built Worker**: one UTF-8 file per module (the entry, its chunks, text modules), together at most 4 MiB of
+       code (`esm`, `cjs` and `text`), plus up to 8 MiB of source maps. The API has no way to build from your own TypeScript:
+       bundle it first, as Wrangler does.
+    5. `POST /v1/apps/{project}/builds` with `{kind: "bundle", bundle: {main_module, modules, metadata}, build, spec}`.
+       `metadata` is a Cloudflare script-upload metadata object (`compatibility_date`, `bindings`, `triggers`,
+       `queue_consumers`, `migrations`...): the Cloud derives the app's bindings, crons, queue consumers and service
+       bindings from it, so the `spec` carries only the routes (`hosts_patch`), `assets_manifest_ref` and `limits`.
+       A `secret_text` binding sets that secret when the build lands (the value is sealed on receipt, kept out of the build
+       row and the logs). **This is how a team creates or updates an app**; there is no separate create call. Secrets are not
+       allowed in a build's `spec` (it is stored in plain text).
     6. Follow `GET /v1/builds/{id}/events` (Server-Sent Events) until `done`, or poll `GET /v1/builds/{id}` until
        `state` is `ready`, `failed` or `canceled`. `record_generation` appears on the build when it is `ready`.
     7. If there are secrets: `PATCH /v1/apps/{project}/secrets`; it returns a newer `record_generation`.
     8. **Is it live?** Poll `GET /v1/apps/{project}` until `apply.state` is `applied` and `apply.applied_generation` is at
        least the `record_generation` you are waiting for. The CLI treats `failed` and `fenced` as terminal (`apply.error` says
        why) and otherwise waits up to 120 s, polling every 2 s. `apply` is null until the first apply was attempted.
+
+    `kind: "generated"` (one file of generated JavaScript from the CLI's `build --standalone --emit-only`, named by
+    `source_sha256`) is still accepted and builds the same way, but a new client should send a bundle.
 
     **Redeploying an earlier version.** A finished build names its `module_sha256`. `PUT /v1/apps/{project}` accepts a
     module your own team's builds produced, so a spec with `module.sha256` set to an earlier build's value moves the app
@@ -376,9 +384,9 @@ paths:
     put:
       operationId: putSource
       tags: [Uploads]
-      summary: "Upload a source bundle"
+      summary: "Upload a module or a source"
       description: |
-        The bytes of the app's generated JavaScript, as `application/octet-stream`. At most 8 MiB, non-empty, valid
+        The bytes of one module of a bundle build (or of the generated JavaScript of a `generated` build), as `application/octet-stream`. At most 8 MiB, non-empty, valid
         UTF-8, and `sha256` must be the lowercase hex SHA-256 of exactly these bytes (else 400 `digest mismatch`).
         Idempotent. Not tied to an app until a build names it. The source belongs to the uploading team: another team's
         build cannot name it. New bytes count against the team's 24-hour budget (429 `quota-upload`), and uploads are
@@ -392,7 +400,7 @@ paths:
               type: string
               format: binary
               contentMediaType: application/octet-stream
-              description: "The whole request body is the app's generated JavaScript: at most 8 MiB, non-empty, valid UTF-8. Send it with `Content-Type: application/octet-stream`; `sha256` in the path must be the SHA-256 of exactly these bytes."
+              description: "The whole request body is one module's source text (or the generated JavaScript of a `generated` build): at most 8 MiB, non-empty, valid UTF-8. Send it with `Content-Type: application/octet-stream`; `sha256` in the path must be the SHA-256 of exactly these bytes."
       responses:
         "200":
           description: "Stored."
@@ -543,9 +551,21 @@ paths:
         The source must be one this team uploaded (a digest another team holds is 409 `source-missing`). The build quota
         is 429 `quota-builds`.
 
-        `build` is `{"v": 1, "name": "<project>", "cli": {"version": "...", "runtime": "...", "toolchain": "..."}}`;
-        `name` must equal the project. `kind` must be `generated` (the only kind that exists). The source must already
-        be uploaded (409 `source-missing`).
+        `kind` is `bundle` (what a new client sends) or `generated` (the default when `kind` is absent). With `bundle`, name the uploaded modules and
+        send the script-upload metadata in `bundle`; every module must already be uploaded (409 `source-missing`, with
+        `missing` listing the names and digests). The Cloud checks the bundle before it queues anything: the metadata
+        (400, in Cloudflare's `{success: false, errors}` shape beside `error`, `reason` and `path`; reasons such as
+        `binding-type-unsupported`, `flag-unsupported`, `compat-date-invalid`, `migration-unsupported`,
+        `module-type-unsupported`, `syntax-error`, `no-such-module`) and its size (413 `limit-exceeded`: 4 MiB of code).
+        Bindings the Cloud does not offer (`ai`, `browser`, `hyperdrive`, `vectorize`, `workflow`) and `wasm` and Python modules
+        are refused by name. `spec` may not carry `bindings`, `crons`, `queue_consumers` or `services` with this kind: they come from
+        the metadata. A bundle that carries `secret_text` values needs `secret:write` as well as `app:write` (403 `forbidden`,
+        also when the answer would come from the cache). A `503` with `no-bundle-builder` means no builder can take bundles right now.
+
+        With `generated`, `source_sha256` names one uploaded file of generated JavaScript (409 `source-missing`).
+
+        `build` is `{"v": 1, "name": "<project>", "cli": {"version": "...", "runtime": "...", "toolchain": "..."}}`
+        (a bundle client may send `client: {name, version}` instead of `cli`); `name` must equal the project.
       x-sproutboat-permission: "app:write"
       requestBody:
         required: true
@@ -563,11 +583,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Build" }
-        "400": { $ref: "#/components/responses/Invalid" }
+        "400": { $ref: "#/components/responses/InvalidBuild" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenBuild" }
         "409": { $ref: "#/components/responses/ConflictBuild" }
-        "413": { $ref: "#/components/responses/TooLarge" }
+        "413": { $ref: "#/components/responses/TooLargeBuild" }
         "429": { $ref: "#/components/responses/LimitedBuild" }
         "503": { $ref: "#/components/responses/UnavailableBuild" }
     get:
@@ -642,9 +662,15 @@ paths:
       tags: [Builds]
       summary: "Stream a build's log"
       description: |
-        `text/event-stream`. Frames: `state` (state or queue position changed), `log` (a chunk of build output, `id` is
-        its sequence number), `done` (once, the final build object; the stream then ends) and `error`. A `: keepalive`
-        comment arrives every few seconds. Past logs are replayed from `after`, so to reconnect after a drop pass the
+        `text/event-stream`. Frames: `state` (state or queue position changed), `steps` (the build's named steps, each
+        `{key, label, state, started_at, ms}` with `state` one of pending, running, done, failed, canceled, skipped, whenever
+        one changes: Initializing build environment, then for a Git build Cloning git repository, Installing dependencies
+        and Building application, then Compiling and Deploying), `log` (the lines one stored row yields: `text`, newline-terminated, and `parts`, each line as `{step, text}`;
+        `id` is the stored row's sequence number, one frame per row, and a row that shows nothing sends none), `done` (once, the final build object; the stream then ends) and `error`. The
+        lines are the team's view of the log: your own install and build output as it was written (scratch paths made
+        repo-relative), the step durations, and where the sprout is live; the builder's name, the compiler's verdict and
+        memory numbers stay in the operator's record. A finished build replays all of it. The closing "Deployed" line has no
+        stored row, so it comes again on a resume. A `: keepalive` comment arrives every few seconds. Past logs are replayed from `after`, so to reconnect after a drop pass the
         last `id` you saw as `after` (or as `Last-Event-ID`). The stream is closed by the server after 20 minutes
         whatever the state: reconnect, or fall back to polling `GET /v1/builds/{id}`. The log of a build is kept to
         256 KiB and ends with `[log truncated at 256 KiB]` beyond that.
@@ -670,9 +696,12 @@ paths:
                     event: state
                     data: {"state":"queued","position":1,"waiting":null,"expected_s":60,"estimated_start_s":0,"starved":false}
 
+                    event: steps
+                    data: {"steps":[{"key":"init","label":"Initializing build environment","state":"done","started_at":"2026-11-29T02:12:03.000Z","ms":9000},{"key":"compile","label":"Compiling","state":"running","started_at":"2026-11-29T02:12:12.000Z","ms":null},{"key":"deploy","label":"Deploying","state":"pending","started_at":null,"ms":null}]}
+
                     id: 1
                     event: log
-                    data: {"text":"compiling...\n"}
+                    data: {"text":"Compiling to native code\n","parts":[{"step":"compile","text":"Compiling to native code"}]}
 
                     event: done
                     data: {"id":"...","state":"ready","record_generation":7}
@@ -1588,10 +1617,11 @@ paths:
                       ops_per_sec: { type: [integer, "null"], description: "Ceiling for `limits.ops_per_sec`: binding operations per second." }
                       source_mb_per_day: { type: [integer, "null"], description: "MiB of new sources the team may upload in a rolling 24 hours." }
                       asset_mb_per_day: { type: [integer, "null"], description: "MiB of new static asset blobs the team may upload in a rolling 24 hours." }
+                      domains: { type: [integer, "null"], description: "Custom domains the team may hold, pending or verified (429 `domain-limit` over it)." }
                   overridden:
                     type: array
                     description: "The limits raised (or lowered) for this team."
-                    items: { type: string, enum: [apps, memory_mb, builds_per_day, storage_mb, cpu_ms, wall_ms, rate_rps, ops_per_sec, source_mb_per_day, asset_mb_per_day] }
+                    items: { type: string, enum: [apps, memory_mb, builds_per_day, storage_mb, cpu_ms, wall_ms, rate_rps, ops_per_sec, source_mb_per_day, asset_mb_per_day, domains] }
                   contact: { type: string, description: "Where to ask for more room: an email address or a URL (by default `support@sproutboat.com`). It is the address the quota messages name." }
                   new_app_refusal:
                     type: [object, "null"]
@@ -1603,6 +1633,7 @@ paths:
                     type: object
                     properties:
                       apps: { type: integer }
+                      domains: { type: integer, description: "Custom domains the team holds (against `limits.domains`)." }
                       builds_24h: { type: integer, description: "Builds that compiled in the last 24 hours (against `limits.builds_per_day`); cache hits and prebuilds are free." }
                       builds_next_slot_s: { type: [integer, "null"], description: "Seconds until the oldest counted build is 24 hours old and frees one build (never under 60; the `retry_after_s` of a 429 `quota-builds`). Null when no build counts. Room comes back one build at a time, not at a fixed hour." }
                       assets_mb: { type: number, description: "MiB of static assets across the team's apps." }
@@ -1730,6 +1761,16 @@ components:
           schema:
             oneOf:
               - $ref: "#/components/schemas/ErrorInvalid"
+              - $ref: "#/components/schemas/ErrorPlain"
+    InvalidBuild:
+      description: "The build request is malformed. `path` names the field. A bundle that the Cloud refuses before it queues anything is answered in Cloudflare's shape as well, `{success: false, errors: [{code, message, reason, path}]}` beside `error`, `reason` and `path`; the reason is the emitter's, for example `binding-invalid` (a service binding to an app that is not deployed, or to itself), `module-type-unsupported` (a `data`, `wasm` or Python module), `binding-type-unsupported`, `flag-unsupported`, `compat-date-invalid`, `migration-unsupported`, `syntax-error`, `no-such-module` or `import-attribute-refused`. Branch on `reason`, and read `error` when `errors` is absent."
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ErrorInvalid"
+              - $ref: "#/components/schemas/ErrorBindingInvalid"
+              - $ref: "#/components/schemas/ErrorModuleTypeUnsupported"
               - $ref: "#/components/schemas/ErrorPlain"
     InvalidInvocations:
       description: "A parameter is malformed or out of range (`invalid`, with its `path`): a bad `status`, `level`, `lines`, `from` or `to`, or a `to` that is not after `from`."
@@ -1860,6 +1901,15 @@ components:
           schema:
             oneOf:
               - $ref: "#/components/schemas/ErrorTooLarge"
+              - $ref: "#/components/schemas/ErrorPlain"
+    TooLargeBuild:
+      description: "The request is over a limit: the body (`too-large`), or a bundle's code over 4 MiB, its source maps over 8 MiB, or its modules over 16 MiB in all (`limit-exceeded`, checked from the sizes of the uploaded modules, before anything is queued)."
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ErrorTooLarge"
+              - $ref: "#/components/schemas/ErrorLimitExceeded"
               - $ref: "#/components/schemas/ErrorPlain"
     TooLargeQuery:
       description: "The request is over the limit (`too-large`) or the result is over 8 MiB (`result-too-large`)."
@@ -2000,18 +2050,20 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorAgentError" }
     UnavailableBuild:
-      description: "Builds are not available right now: `builds-disabled` (this Cloud does not build) or `no-builder` (none is ready; retry in a few minutes)."
+      description: "Builds are not available right now: `builds-disabled` (this Cloud does not build), `no-builder` (none is ready; retry in a few minutes) or `no-bundle-builder` (none can take a bundle yet; retry in a few minutes)."
       content:
         application/json:
           schema:
             oneOf:
               - $ref: "#/components/schemas/ErrorBuildsDisabled"
               - $ref: "#/components/schemas/ErrorNoBuilder"
+              - $ref: "#/components/schemas/ErrorNoBundleBuilder"
             discriminator:
               propertyName: reason
               mapping:
                 builds-disabled: "#/components/schemas/ErrorBuildsDisabled"
                 no-builder: "#/components/schemas/ErrorNoBuilder"
+                no-bundle-builder: "#/components/schemas/ErrorNoBundleBuilder"
     UnavailableAudit:
       description: "The audit log could not record the request (`reason: audit-unavailable`); nothing was served. Retry shortly."
       content:
@@ -2292,12 +2344,21 @@ components:
         reason: { type: string, const: route-taken, enum: [route-taken] }
         path: { type: string, const: hosts, enum: [hosts] }
     ErrorSourceMissing:
-      description: "The build names a `source_sha256` this team has not uploaded (a source another team holds does not count). Upload it with `PUT /v1/sources/{sha256}`, then start the build again."
+      description: "The build names a `source_sha256`, or a bundle module, that this team has not uploaded (one another team holds does not count). Upload it with `PUT /v1/sources/{sha256}`, then start the build again."
       type: object
       required: [error, reason]
       properties:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: source-missing, enum: [source-missing] }
+        missing:
+          type: array
+          description: "For a bundle: the modules not uploaded, as `{name, sha256}`."
+          items:
+            type: object
+            required: [name, sha256]
+            properties:
+              name: { type: string }
+              sha256: { $ref: "#/components/schemas/Sha256" }
     ErrorBlobsMissing:
       description: "The manifest names blobs this team has not uploaded. Upload them with `PUT /v1/assets/blobs/{sha256}`, then the manifest again."
       type: object
@@ -2448,7 +2509,7 @@ components:
         reason: { type: string, const: busy, enum: [busy] }
         retry_after: { type: integer, description: "Seconds to wait; also the `Retry-After` header." }
     ErrorDomainLimit:
-      description: "The team holds the maximum number of custom domains (10). Release one first."
+      description: "The team holds as many custom domains as its limit (`limits.domains` in GET /v1/limits, 10 by default). Remove one first."
       type: object
       required: [error, reason]
       properties:
@@ -2521,6 +2582,37 @@ components:
       properties:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: no-builder, enum: [no-builder] }
+    ErrorBindingInvalid:
+      description: "A binding of a bundle's metadata cannot be used: a service binding names an app that is not deployed in this team (deploy it first), or the app itself, or the compatibility date is older than service bindings need (2026-11-18)."
+      type: object
+      required: [error, reason]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: binding-invalid, enum: [binding-invalid] }
+        path: { type: string }
+    ErrorModuleTypeUnsupported:
+      description: "A module of a bundle has a type the Cloud does not take: `data` (the upload carries UTF-8 text only), `wasm` or Python. `esm`, `cjs`, `text` and `sourcemap` are the types."
+      type: object
+      required: [error, reason]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: module-type-unsupported, enum: [module-type-unsupported] }
+        path: { type: string }
+    ErrorLimitExceeded:
+      description: "A bundle is over a size cap: 4 MiB of code (`esm`, `cjs`, `text`), 8 MiB of source maps or 16 MiB of modules in all."
+      type: object
+      required: [error, reason]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: limit-exceeded, enum: [limit-exceeded] }
+        path: { type: string }
+    ErrorNoBundleBuilder:
+      description: "No builder can take a bundle build right now. Retry in a few minutes."
+      type: object
+      required: [error, reason]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: no-bundle-builder, enum: [no-bundle-builder] }
     ErrorTimeout:
       description: "The host did not answer in time. `committed` says whether a write may have been applied: `no` (the host timed out inside a transaction), or `unknown` (the Cloud's own timeout, or a D1 request without a transaction). Check before retrying a write."
       type: object
@@ -2837,12 +2929,36 @@ components:
       allOf:
         - $ref: "#/components/schemas/SpecShared"
     CreateBuildRequest:
+      description: "A `bundle` build (the modules and metadata of a Cloudflare script upload) or a `generated` build (one file of generated JavaScript). `kind` defaults to `generated` when it is absent, so send it."
       type: object
-      required: [source_sha256, build]
+      required: [build]
       additionalProperties: true
       properties:
-        source_sha256: { $ref: "#/components/schemas/Sha256" }
-        kind: { type: string, enum: [generated], default: generated }
+        kind: { type: string, enum: [bundle, generated], default: generated }
+        source_sha256: { $ref: "#/components/schemas/Sha256", description: "For `kind: generated` only (400 with a bundle): the digest of the uploaded generated JavaScript." }
+        bundle:
+          type: object
+          description: "For `kind: bundle` only. Every module must be uploaded with `PUT /v1/sources/{sha256}` first."
+          required: [main_module, modules, metadata]
+          additionalProperties: false
+          properties:
+            main_module: { type: string, description: "The name of the entry module, one of `modules`." }
+            modules:
+              type: array
+              description: "At most 256 modules; 4 MiB of code (`esm`, `cjs`, `text`) and 8 MiB of source maps in all. `data`, `wasm` and Python modules are refused."
+              items:
+                type: object
+                required: [name, type, sha256]
+                additionalProperties: false
+                properties:
+                  name: { type: string, description: "The module's path, as the import specifiers name it." }
+                  type: { type: string, enum: [esm, cjs, text, sourcemap], description: "How the module is read." }
+                  sha256: { $ref: "#/components/schemas/Sha256" }
+            metadata:
+              type: object
+              additionalProperties: true
+              description: "Cloudflare's script-upload metadata: `main_module`, `compatibility_date`, `compatibility_flags`, `bindings` (`kv_namespace`, `d1`, `r2_bucket`, `queue`, `durable_object_namespace`, `service`, `plain_text`, `secret_text`, `assets`...), `triggers` (crons), `queue_consumers`, `migrations`. A `secret_text` binding's `text` is the secret's value: it is sealed on receipt and never stored in the build, a log or the cache key."
+              x-sensitive: true
         build:
           type: object
           required: [v, name]
@@ -2853,6 +2969,10 @@ components:
               type: object
               additionalProperties: true
               description: "What produced the source: `{version, runtime?, toolchain?}`. Recorded and part of the cache key. Whole `build` object: at most 16 KiB."
+            client:
+              type: object
+              additionalProperties: true
+              description: "What sent a bundle, for a provider or another tool: `{name, version?}`. Recorded and part of the cache key."
         spec: { $ref: "#/components/schemas/BuildSpec" }
     Build:
       type: object
