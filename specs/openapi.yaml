@@ -306,6 +306,9 @@ paths:
         already over a ceiling keeps its value and can be lowered or redeployed, not raised. Route keys: a team may add only
         `<name>.<team slug>.sproutboat.app` (any path under it) or a hostname it has verified as a custom domain;
         another route is 403 `host-not-yours`. A route another app holds is 409 `route-taken`.
+
+        `required_secrets` is Wrangler's `secrets.required`: the secrets the version cannot run without. A write that would leave one of them unset (not stored, and not
+        set by this same write) is 409 `required-secrets-missing`, with `names`. Omitted, the stored list is kept; `[]` clears it.
       x-sproutboat-permission: "app:write"
       requestBody:
         required: true
@@ -321,7 +324,7 @@ paths:
         "400": { $ref: "#/components/responses/Invalid" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/ForbiddenApp" }
-        "409": { $ref: "#/components/responses/ConflictRoutes" }
+        "409": { $ref: "#/components/responses/ConflictPutApp" }
         "413": { $ref: "#/components/responses/TooLarge" }
         "429": { $ref: "#/components/responses/KeyRateLimited" }
     delete:
@@ -391,6 +394,8 @@ paths:
         Idempotent. Not tied to an app until a build names it. The source belongs to the uploading team: another team's
         build cannot name it. New bytes count against the team's 24-hour budget (429 `quota-upload`), and uploads are
         rate-limited per team (429 `upload-rate`). A source no build used is deleted after a grace period of at least 48 hours.
+        The bytes are stored (sealed) in object storage before the call answers; if the store does not confirm, nothing is saved and the answer is
+        503 `source-store-unavailable` with `Retry-After`: send the same upload again.
       x-sproutboat-permission: "app:write"
       requestBody:
         required: true
@@ -412,6 +417,7 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "413": { $ref: "#/components/responses/TooLarge" }
         "429": { $ref: "#/components/responses/LimitedSource" }
+        "503": { $ref: "#/components/responses/UnavailableSourceStore" }
   /v1/assets/missing:
     post:
       operationId: assetsMissing
@@ -550,6 +556,10 @@ paths:
         the `limits` the spec asks for against the account's ceilings (403 `quota-*`, as for `PUT /v1/apps/{project}`).
         The source must be one this team uploaded (a digest another team holds is 409 `source-missing`). The build quota
         is 429 `quota-builds`.
+
+        `spec.required_secrets` is Wrangler's `secrets.required`. Every deploy states it: a spec without the key clears the app's list. A name that is not a stored secret
+        (and not a `secret_text` value of the same bundle) is 409 `required-secrets-missing` before anything is queued, and the landing checks again under the app's lock, so a
+        secret deleted while the build ran fails the build with `apply_failed` instead of going live without it. A new app has no secrets to put yet: give them in the bundle's `secret_text` bindings.
 
         `kind` is `bundle` (what a new client sends) or `generated` (the default when `kind` is absent). With `bundle`, name the uploaded modules and
         send the script-upload metadata in `bundle`; every module must already be uploaded (409 `source-missing`, with
@@ -743,6 +753,8 @@ paths:
         A name you set that the app's `bindings` do not declare as a `secret` is stored, but the Worker's `env` does not carry it: the answer lists it in `warnings`
         (`code: secret-not-declared`, with the `fix`) and the status is still 200. Declare it in the deploy's `bindings` and the value goes live with that deploy. Names match `[A-Za-z_][A-Za-z0-9_]*`, at
         most 128 characters; at most 128 secrets per app and 64 KiB of values in total. Values are strings.
+        A name the live version lists in `required_secrets` cannot be deleted (409 `secret-required`, with `names`; nothing is written): deploy a version without it first. Judged on what is left,
+        so a patch that deletes and sets the same name is accepted.
       x-sproutboat-permission: "secret:write"
       requestBody:
         required: true
@@ -766,6 +778,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ConflictSecretRequired" }
         "413": { $ref: "#/components/responses/TooLarge" }
         "429": { $ref: "#/components/responses/KeyRateLimited" }
   /v1/apps/{project}/secrets/{name}:
@@ -806,7 +819,7 @@ paths:
       operationId: deleteSecret
       tags: [Secrets]
       summary: "Delete one secret"
-      description: "404 `no such secret` when the app has no secret by that name (nothing is written then)."
+      description: "404 `no such secret` when the app has no secret by that name (nothing is written then). 409 `secret-required` when the live version lists the name in `required_secrets` (Wrangler's `secrets.required`): deploy a version that does not require it first."
       x-sproutboat-permission: "secret:write"
       responses:
         "200":
@@ -817,6 +830,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/ConflictSecretRequired" }
         "429": { $ref: "#/components/responses/KeyRateLimited" }
   /v1/apps/{project}/routes:
     parameters:
@@ -860,7 +874,7 @@ paths:
     get:
       operationId: listDomains
       tags: [Routes and domains]
-      summary: "List the team's custom domains"
+      summary: "List domains"
       x-sproutboat-permission: "domain:read"
       responses:
         "200":
@@ -1215,7 +1229,7 @@ paths:
     get:
       operationId: getAppEvents
       tags: [Observability]
-      summary: "Recent exceptions and triggers"
+      summary: "App exceptions"
       description: |
         The last 20 events of a kind (40 without `kind`), newest first. This is **not** a log stream: it holds uncaught
         exceptions and cron or queue triggers with their status and duration, kept in a small ring.
@@ -1255,7 +1269,7 @@ paths:
     get:
       operationId: getAppLogs
       tags: [Observability]
-      summary: "Recent log lines of a running app"
+      summary: "App logs"
       description: |
         The last lines of what the app printed (`console.log`, `console.error`, uncaught errors) and of the host's own lines about it
         (a request line per request, a worker that stopped), oldest first, as plain text lines. The control plane stores none of it: the
@@ -1298,7 +1312,7 @@ paths:
     get:
       operationId: tailApp
       tags: [Observability]
-      summary: "Stream a running app's events live"
+      summary: "Live events"
       description: |
         `text/event-stream`, the frames `sproutboat tail` reads. Each `data:` line is one JSON object with a `type`:
 
@@ -1376,7 +1390,7 @@ paths:
     get:
       operationId: listAppInvocations
       tags: [Observability]
-      summary: "Recent runs of a running app, one per request"
+      summary: "List invocations"
       description: |
         What the Logs tab shows: the app's last stored output grouped into **invocations**, newest first. One invocation is one run of a handler:
         a request (`handler: fetch`), a cron run (`scheduled`), a queue or alarm delivery or other background wake-up (`trigger`), or output no run claimed
@@ -1489,7 +1503,7 @@ paths:
     get:
       operationId: tailAppInvocations
       tags: [Observability]
-      summary: "Stream a running app's runs live, one per request"
+      summary: "Tail invocations"
       description: |
         `text/event-stream`, the live counterpart of `GET /v1/apps/{project}/invocations`. Each `data:` line is one JSON object with a `type`:
 
@@ -1591,7 +1605,7 @@ paths:
     get:
       operationId: getLimits
       tags: [Meta]
-      summary: "Get the team's limits and usage"
+      summary: "Limits and usage"
       description: "The free alpha limits that apply to the team (defaults, with any limit raised for this team) and what it uses now. `null` is unlimited. Builds and uploads are counted over a rolling 24 hours: nothing resets at midnight. Memory, CPU, wall time, request rate and operations are ceilings on what an app may ask for in `limits`, so they have no usage."
       x-sproutboat-permission: "app:read"
       responses:
@@ -1609,7 +1623,8 @@ paths:
                     properties:
                       apps: { type: [integer, "null"] }
                       memory_mb: { type: [integer, "null"], description: "MiB per app." }
-                      builds_per_day: { type: [integer, "null"], description: "Builds that compile in a rolling 24 hours; cached builds are free." }
+                      builds_per_hour: { type: [integer, "null"], description: "Builds that compile in a rolling hour (429 `team-hourly-limit` over it); cached builds are free. Added 2026-12-01; it replaces a fixed 20 an hour that no override could lift." }
+                      builds_per_day: { type: [integer, "null"], description: "Builds that compile in a rolling 24 hours (429 `quota-builds` over it); cached builds are free." }
                       storage_mb: { type: [integer, "null"], description: "MiB: the ceiling for `limits.storage_mb`, and the team's static assets together." }
                       cpu_ms: { type: [integer, "null"], description: "Ceiling for `limits.cpu_ms`: milliseconds of CPU per request." }
                       wall_ms: { type: [integer, "null"], description: "Ceiling for `limits.wall_ms`: milliseconds of wall time per request." }
@@ -1621,7 +1636,7 @@ paths:
                   overridden:
                     type: array
                     description: "The limits raised (or lowered) for this team."
-                    items: { type: string, enum: [apps, memory_mb, builds_per_day, storage_mb, cpu_ms, wall_ms, rate_rps, ops_per_sec, source_mb_per_day, asset_mb_per_day, domains] }
+                    items: { type: string, enum: [apps, memory_mb, builds_per_hour, builds_per_day, storage_mb, cpu_ms, wall_ms, rate_rps, ops_per_sec, source_mb_per_day, asset_mb_per_day, domains] }
                   contact: { type: string, description: "Where to ask for more room: an email address or a URL (by default `support@sproutboat.com`). It is the address the quota messages name." }
                   new_app_refusal:
                     type: [object, "null"]
@@ -1634,8 +1649,9 @@ paths:
                     properties:
                       apps: { type: integer }
                       domains: { type: integer, description: "Custom domains the team holds (against `limits.domains`)." }
+                      builds_1h: { type: integer, description: "Builds that compiled in the last hour (against `limits.builds_per_hour`); cache hits and prebuilds are free. Added 2026-12-01." }
                       builds_24h: { type: integer, description: "Builds that compiled in the last 24 hours (against `limits.builds_per_day`); cache hits and prebuilds are free." }
-                      builds_next_slot_s: { type: [integer, "null"], description: "Seconds until the oldest counted build is 24 hours old and frees one build (never under 60; the `retry_after_s` of a 429 `quota-builds`). Null when no build counts. Room comes back one build at a time, not at a fixed hour." }
+                      builds_next_slot_s: { type: [integer, "null"], description: "When the team gets a build back, in seconds (never under 60). When a build limit is full it is that limit's slot, as `retry_after_s` of the 429 (the longer of the two if both are full); with room it is when the oldest counted build leaves the longest limited window. Null when no build counts against a limit that applies, or when both limits are unlimited (an unlimited limit has no slot; before 2026-12-01 this was about 84,000 for such a team). Room comes back one build at a time, not at a fixed hour." }
                       assets_mb: { type: number, description: "MiB of static assets across the team's apps." }
                       sources_mb_24h: { type: number, description: "MiB of new sources the team uploaded in the last 24 hours (against `limits.source_mb_per_day`)." }
                       assets_mb_24h: { type: number, description: "MiB of new asset blobs the team uploaded in the last 24 hours (against `limits.asset_mb_per_day`)." }
@@ -1835,19 +1851,39 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorRouteTaken" }
+    ConflictPutApp:
+      description: "Another app holds one of the routes (`route-taken`), or the write would leave a required secret unset (`required-secrets-missing`)."
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ErrorRouteTaken"
+              - $ref: "#/components/schemas/ErrorRequiredSecretsMissing"
+            discriminator:
+              propertyName: reason
+              mapping:
+                route-taken: "#/components/schemas/ErrorRouteTaken"
+                required-secrets-missing: "#/components/schemas/ErrorRequiredSecretsMissing"
+    ConflictSecretRequired:
+      description: "The live version lists the secret in `required_secrets` (`reason: secret-required`, `names`): deploy a version without it first."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorSecretRequired" }
     ConflictBuild:
-      description: "The source is not uploaded (`source-missing`), or another app holds a route (`route-taken`)."
+      description: "The source is not uploaded (`source-missing`), another app holds a route (`route-taken`), or a required secret is not set (`required-secrets-missing`)."
       content:
         application/json:
           schema:
             oneOf:
               - $ref: "#/components/schemas/ErrorSourceMissing"
               - $ref: "#/components/schemas/ErrorRouteTaken"
+              - $ref: "#/components/schemas/ErrorRequiredSecretsMissing"
             discriminator:
               propertyName: reason
               mapping:
                 source-missing: "#/components/schemas/ErrorSourceMissing"
                 route-taken: "#/components/schemas/ErrorRouteTaken"
+                required-secrets-missing: "#/components/schemas/ErrorRequiredSecretsMissing"
     ConflictBlobs:
       description: "Blobs the manifest names are not uploaded (`reason: blobs-missing`, `missing`, `missing_count`)."
       content:
@@ -1977,7 +2013,7 @@ components:
                 key-rate-limited: "#/components/schemas/ErrorKeyRateLimited"
                 upload-rate: "#/components/schemas/ErrorUploadRate"
     LimitedBuild:
-      description: "`team-queue-full` (3 builds already queued or running for the team), `team-hourly-limit` (20 builds in the last hour), `queue-full` (platform-wide queue), `quota-builds` (the free alpha builds per 24 hours) or `key-rate-limited`. Honor `Retry-After`."
+      description: "`team-queue-full` (3 builds already queued or running for the team), `team-hourly-limit` (the team's `limits.builds_per_hour`, 20 by default, in the last hour; with `limit`, `used` and `retry_after_s`), `queue-full` (platform-wide queue), `quota-builds` (the free alpha builds per 24 hours) or `key-rate-limited`. Honor `Retry-After`."
       headers:
         Retry-After: { $ref: "#/components/headers/RetryAfter" }
       content:
@@ -2064,6 +2100,13 @@ components:
                 builds-disabled: "#/components/schemas/ErrorBuildsDisabled"
                 no-builder: "#/components/schemas/ErrorNoBuilder"
                 no-bundle-builder: "#/components/schemas/ErrorNoBundleBuilder"
+    UnavailableSourceStore:
+      description: "The object store did not take the upload (`reason: source-store-unavailable`); nothing was saved. Send it again after `Retry-After`."
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorSourceStoreUnavailable" }
     UnavailableAudit:
       description: "The audit log could not record the request (`reason: audit-unavailable`); nothing was served. Retry shortly."
       content:
@@ -2343,6 +2386,22 @@ components:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: route-taken, enum: [route-taken] }
         path: { type: string, const: hosts, enum: [hosts] }
+    ErrorRequiredSecretsMissing:
+      description: "The deploy would leave secrets listed in `required_secrets` (Wrangler's `secrets.required`) unset. `names` are the missing ones. Set them first (`PATCH /v1/apps/{project}/secrets`), or supply them in the deploy; a new app supplies them as `secret_text` values in the bundle."
+      type: object
+      required: [error, reason, names]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: required-secrets-missing, enum: [required-secrets-missing] }
+        names: { type: array, items: { type: string } }
+    ErrorSecretRequired:
+      description: "The delete would leave secrets the live version lists in `required_secrets` unset. `names` are the ones it would break."
+      type: object
+      required: [error, reason, names]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: secret-required, enum: [secret-required] }
+        names: { type: array, items: { type: string } }
     ErrorSourceMissing:
       description: "The build names a `source_sha256`, or a bundle module, that this team has not uploaded (one another team holds does not count). Upload it with `PUT /v1/sources/{sha256}`, then start the build again."
       type: object
@@ -2465,12 +2524,15 @@ components:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: team-queue-full, enum: [team-queue-full] }
     ErrorTeamHourlyLimit:
-      description: "The team started 20 builds (not cached) in the last hour."
+      description: "Free alpha quota: the team started `limits.builds_per_hour` builds (not cached) in the last hour (20 by default; the operator can change it per team). Until 2026-12-01 this had no fields besides `error` and `reason`; `limit`, `used`, `retry_after_s` and the `Retry-After` header were added."
       type: object
       required: [error, reason]
       properties:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: team-hourly-limit, enum: [team-hourly-limit] }
+        limit: { type: integer }
+        used: { type: integer }
+        retry_after_s: { type: integer, description: "Until the next slot opens; also the `Retry-After` header." }
     ErrorQueueFull:
       description: "The platform-wide build queue is full."
       type: object
@@ -2561,6 +2623,14 @@ components:
       properties:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: host-unavailable, enum: [host-unavailable] }
+    ErrorSourceStoreUnavailable:
+      description: "The object store did not confirm the upload, so nothing was saved. Send it again after `Retry-After`."
+      type: object
+      required: [error, reason]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: source-store-unavailable, enum: [source-store-unavailable] }
+        retry_after_s: { type: integer }
     ErrorAuditUnavailable:
       description: "The audit log could not record the request, so nothing was served. Retry shortly."
       type: object
@@ -2896,6 +2966,11 @@ components:
           items: { type: string, maxLength: 128, description: "Five fields of digits, letters and `* , / -`." }
         queue_consumers: { type: array, maxItems: 16, items: { $ref: "#/components/schemas/QueueConsumer" } }
         limits: { $ref: "#/components/schemas/Limits" }
+        required_secrets:
+          type: array
+          maxItems: 128
+          items: { type: string, pattern: "^[A-Za-z_][A-Za-z0-9_]{0,127}$" }
+          description: "Wrangler's `secrets.required`: secrets the version cannot run without. A write that would leave one unset is 409 `required-secrets-missing`; deleting one is 409 `secret-required`. Omitted on `PUT`, the stored list is kept; on a build's `spec` every deploy states it (omitted clears)."
         egress_policy_ref: { type: [string, "null"] }
         assets_manifest_ref:
           type: [string, "null"]
@@ -3061,6 +3136,7 @@ components:
         app_id: { type: string }
         project: { type: string }
         record_generation: { type: integer, description: "Increases with every write to the app." }
+        required_secrets: { type: [array, "null"], items: { type: string }, description: "Wrangler's `secrets.required` of the live version: the secrets that cannot be deleted while it is live. Null without `secret:list`, like `spec.secrets` (the `names` of a 409 are left as they are: they are what the caller's own write was refused for)." }
         spec:
           allOf:
             - $ref: "#/components/schemas/SpecShared"
