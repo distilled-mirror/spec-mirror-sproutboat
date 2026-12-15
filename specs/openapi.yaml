@@ -64,8 +64,9 @@ info:
 
     Not every error has a `reason` (schema `ErrorPlain`): a missing app or build is `{"error": "no such app"}` (404), a
     wrong method is 405 `{"error": "method not allowed"}`, an unknown path is 404 `{"error": "not found"}`, and an
-    unexpected failure is 500 `{"error": "internal error"}`. The one 403 without a `reason` is
-    `{"error": "module-upload-disabled", "message": "..."}` (`ErrorModuleUploadDisabled`): read `error`.
+    unexpected failure is 500 `{"error": "internal error"}`. The 403 `module-upload-disabled` also carries a `reason`
+    (`{"error": "module-upload-disabled", "reason": "module-upload-disabled", "message": "..."}`, `ErrorModuleUploadDisabled`);
+    `error` keeps the same value for clients that read it before `reason` was added.
     Statuses: 400 invalid input, 401 missing, invalid, expired or revoked key, 403 the key lacks a grant
     (`reason: forbidden`, `need`), may not use a route (`host-not-yours`) or is over a quota, 404 not found (another
     team's app is also 404), 409 conflict, 411 a chunked upload without a declared length, 413 too large (`too-large`,
@@ -335,7 +336,7 @@ paths:
         Marks the app deleted; the Cloud then removes it from its host, so it stops serving shortly after. A key with `app:delete` may
         delete any app of the team; a key with only `app:delete_own` may delete the apps that very key created (an app
         made by another key, or before creator tracking, is 403 `forbidden`, `need: app:delete`).
-        Deleting an app that is already gone is 404. Not undoable.
+        Deleting an app that is already gone is 404. Not undoable. The app's KV, D1, R2, queue and Durable Object data is **kept** on the host and found again by a new app of the same team and name; a fixed 10 MiB per deleted app keeps counting against the team's `limits.storage_mb` (`usage.storage_left_mb` in `GET /v1/limits`) and does not expire. A deploy that reattaches it carries a `reused-name-storage` warning.
       x-sproutboat-permission: "app:delete_own"
       responses:
         "200":
@@ -699,22 +700,23 @@ paths:
           description: "The event stream."
           content:
             text/event-stream:
-              schema:
-                type: string
-                examples:
-                  - |
-                    event: state
-                    data: {"state":"queued","position":1,"waiting":null,"expected_s":60,"estimated_start_s":0,"starved":false}
+              schema: { $ref: "#/components/schemas/BuildStreamEvent" }
+              examples:
+                wire:
+                  summary: "As sent on the wire"
+                  value: |
+                      event: state
+                      data: {"state":"queued","position":1,"waiting":null,"expected_s":60,"estimated_start_s":0,"starved":false}
 
-                    event: steps
-                    data: {"steps":[{"key":"init","label":"Initializing build environment","state":"done","started_at":"2026-11-29T02:12:03.000Z","ms":9000},{"key":"compile","label":"Compiling","state":"running","started_at":"2026-11-29T02:12:12.000Z","ms":null},{"key":"deploy","label":"Deploying","state":"pending","started_at":null,"ms":null}]}
+                      event: steps
+                      data: {"steps":[{"key":"init","label":"Initializing build environment","state":"done","started_at":"2026-11-29T02:12:03.000Z","ms":9000},{"key":"compile","label":"Compiling","state":"running","started_at":"2026-11-29T02:12:12.000Z","ms":null},{"key":"deploy","label":"Deploying","state":"pending","started_at":null,"ms":null}]}
 
-                    id: 1
-                    event: log
-                    data: {"text":"Compiling to native code\n","parts":[{"step":"compile","text":"Compiling to native code"}]}
+                      id: 1
+                      event: log
+                      data: {"text":"Compiling to native code\n","parts":[{"step":"compile","text":"Compiling to native code"}]}
 
-                    event: done
-                    data: {"id":"...","state":"ready","record_generation":7}
+                      event: done
+                      data: {"id":"...","state":"ready","record_generation":7}
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -1655,6 +1657,7 @@ paths:
                       assets_mb: { type: number, description: "MiB of static assets across the team's apps." }
                       sources_mb_24h: { type: number, description: "MiB of new sources the team uploaded in the last 24 hours (against `limits.source_mb_per_day`)." }
                       assets_mb_24h: { type: number, description: "MiB of new asset blobs the team uploaded in the last 24 hours (against `limits.asset_mb_per_day`)." }
+                      storage_left_mb: { type: number, description: "MiB charged for deleted apps whose KV, D1, R2, queue and Durable Object data is still on a host: a fixed 10 MiB each, until hosts report real sizes. It counts against `limits.storage_mb` and does not expire." }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/KeyRateLimited" }
@@ -1730,13 +1733,14 @@ components:
                 forbidden: "#/components/schemas/ErrorForbidden"
                 host-not-yours: "#/components/schemas/ErrorHostNotYours"
     ForbiddenBuild:
-      description: "The key lacks a grant (`forbidden`), a route is not the team's to use (`host-not-yours`), or the spec's `limits` are over the account's ceilings (`quota-memory`, `quota-storage`, `quota-cpu`, `quota-wall`, `quota-rate`, `quota-ops`)."
+      description: "The key lacks a grant (`forbidden`), a route is not the team's to use (`host-not-yours`), the build would create an app past the team's limit (`quota-apps`, answered at submit, before anything is queued), or the spec's `limits` are over the account's ceilings (`quota-memory`, `quota-storage`, `quota-cpu`, `quota-wall`, `quota-rate`, `quota-ops`)."
       content:
         application/json:
           schema:
             oneOf:
               - $ref: "#/components/schemas/ErrorForbidden"
               - $ref: "#/components/schemas/ErrorHostNotYours"
+              - $ref: "#/components/schemas/ErrorQuotaApps"
               - $ref: "#/components/schemas/ErrorQuotaMemory"
               - $ref: "#/components/schemas/ErrorQuotaStorage"
               - $ref: "#/components/schemas/ErrorQuotaCpu"
@@ -1748,6 +1752,7 @@ components:
               mapping:
                 forbidden: "#/components/schemas/ErrorForbidden"
                 host-not-yours: "#/components/schemas/ErrorHostNotYours"
+                quota-apps: "#/components/schemas/ErrorQuotaApps"
                 quota-memory: "#/components/schemas/ErrorQuotaMemory"
                 quota-storage: "#/components/schemas/ErrorQuotaStorage"
                 quota-cpu: "#/components/schemas/ErrorQuotaCpu"
@@ -1755,7 +1760,7 @@ components:
                 quota-rate: "#/components/schemas/ErrorQuotaRate"
                 quota-ops: "#/components/schemas/ErrorQuotaOps"
     ForbiddenApp:
-      description: "The key lacks a grant (`forbidden`); a route is not the team's to use (`host-not-yours`); the module is not one the team may place (`module-upload-disabled`, the one error with no `reason`: read `error`); or the write is over a free alpha quota (`quota-apps`, `quota-memory`, `quota-storage`, `quota-cpu`, `quota-wall`, `quota-rate`, `quota-ops`)."
+      description: "The key lacks a grant (`forbidden`); a route is not the team's to use (`host-not-yours`); the module is not one the team may place (`module-upload-disabled`); or the write is over a free alpha quota (`quota-apps`, `quota-memory`, `quota-storage`, `quota-cpu`, `quota-wall`, `quota-rate`, `quota-ops`)."
       content:
         application/json:
           schema:
@@ -1770,6 +1775,19 @@ components:
               - $ref: "#/components/schemas/ErrorQuotaWall"
               - $ref: "#/components/schemas/ErrorQuotaRate"
               - $ref: "#/components/schemas/ErrorQuotaOps"
+            discriminator:
+              propertyName: reason
+              mapping:
+                forbidden: "#/components/schemas/ErrorForbidden"
+                host-not-yours: "#/components/schemas/ErrorHostNotYours"
+                module-upload-disabled: "#/components/schemas/ErrorModuleUploadDisabled"
+                quota-apps: "#/components/schemas/ErrorQuotaApps"
+                quota-memory: "#/components/schemas/ErrorQuotaMemory"
+                quota-storage: "#/components/schemas/ErrorQuotaStorage"
+                quota-cpu: "#/components/schemas/ErrorQuotaCpu"
+                quota-wall: "#/components/schemas/ErrorQuotaWall"
+                quota-rate: "#/components/schemas/ErrorQuotaRate"
+                quota-ops: "#/components/schemas/ErrorQuotaOps"
     Invalid:
       description: "The request is malformed. `path` names the field when one is at fault; some refusals (a digest mismatch, a body that is not JSON) carry a message only."
       content:
@@ -2707,11 +2725,12 @@ components:
         properties:
           reason: {}
     ErrorModuleUploadDisabled:
-      description: "403 from `PUT /v1/apps/{project}`: the module is neither the one the app runs nor one your team's builds produced. The one error without a `reason`: the machine-readable name is in `error`."
+      description: "403 from `PUT /v1/apps/{project}`: the module is neither the one the app runs nor one your team's builds produced. Branch on `reason`; `error` carries the same value, kept for clients that read it before `reason` was added."
       type: object
-      required: [error, message]
+      required: [error, reason, message]
       properties:
         error: { type: string, const: module-upload-disabled, enum: [module-upload-disabled] }
+        reason: { type: string, const: module-upload-disabled, enum: [module-upload-disabled] }
         message: { type: string }
     DnsTxtRecord:
       type: object
@@ -2743,6 +2762,13 @@ components:
       properties:
         app_id: { type: string }
         record_generation: { type: integer, description: "Wait for `apply.applied_generation` of the app to reach this." }
+        warnings: { type: array, items: { $ref: "#/components/schemas/Warning" }, description: "Present when the write reattaches the storage a deleted app of the same name left (`reused-name-storage`)." }
+    Warning:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, enum: [reused-name-storage] }
+        message: { type: string, description: "Plain text for the person deploying; the CLI prints it as it is." }
     AppMetrics:
       type: object
       required: [range, step_seconds, from, to, retention, duration_bounds_ms, outcome_names, memory_limit_bytes, points, totals]
@@ -2999,6 +3025,101 @@ components:
                 - type: "null"
             secrets_patch:
               $ref: "#/components/schemas/SecretsPatch"
+    BuildStreamEvent:
+      description: "One message of `GET /v1/builds/{id}/events`: `event` is the name on its `event:` line, `data` its `data:` line read as JSON, and `id` the last `id:` the stream sent, as an SSE client keeps it (a `log` message sets it to the stored row's sequence number, to resume with `after`; a later message carries it on). `: keepalive` comments are not messages."
+      oneOf:
+        - $ref: "#/components/schemas/BuildEventState"
+        - $ref: "#/components/schemas/BuildEventSteps"
+        - $ref: "#/components/schemas/BuildEventLog"
+        - $ref: "#/components/schemas/BuildEventDone"
+        - $ref: "#/components/schemas/BuildEventError"
+      discriminator:
+        propertyName: event
+        mapping:
+          state: "#/components/schemas/BuildEventState"
+          steps: "#/components/schemas/BuildEventSteps"
+          log: "#/components/schemas/BuildEventLog"
+          done: "#/components/schemas/BuildEventDone"
+          error: "#/components/schemas/BuildEventError"
+    BuildEventState:
+      description: "The build's state or queue position changed."
+      type: object
+      required: [event, data]
+      properties:
+        event: { type: string, const: state, enum: [state] }
+        id: { type: string, description: "The stream's last `id:`, as an SSE client keeps it. Present once a `log` message has set it." }
+        data:
+          type: object
+          required: [state, position, waiting, expected_s, estimated_start_s, starved]
+          properties:
+            state: { type: string, enum: [queued, building, ready, failed, canceled] }
+            position: { type: [integer, "null"], description: "Place in the queue while `queued`." }
+            waiting: { type: [string, "null"], description: "Why a queued build is held back. Not a failure." }
+            expected_s: { type: [integer, "null"] }
+            estimated_start_s: { type: [integer, "null"] }
+            starved: { type: boolean }
+    BuildEventSteps:
+      description: "The build's named steps, sent whenever one changes."
+      type: object
+      required: [event, data]
+      properties:
+        event: { type: string, const: steps, enum: [steps] }
+        id: { type: string, description: "The stream's last `id:`, as an SSE client keeps it. Present once a `log` message has set it." }
+        data:
+          type: object
+          required: [steps]
+          properties:
+            steps:
+              type: array
+              items:
+                type: object
+                required: [key, label, state, started_at, ms]
+                properties:
+                  key: { type: string, enum: [init, clone, install, build, compile, deploy] }
+                  label: { type: string }
+                  state: { type: string, enum: [pending, running, done, failed, canceled, skipped] }
+                  started_at: { type: [string, "null"], format: date-time }
+                  ms: { type: [integer, "null"] }
+    BuildEventLog:
+      description: "The lines one stored log row yields. `id` is the row's sequence number; the closing lines of a finished build have no stored row, so they carry the last `id` on."
+      type: object
+      required: [event, data]
+      properties:
+        event: { type: string, const: log, enum: [log] }
+        id: { type: string, description: "The row's sequence number." }
+        data:
+          type: object
+          required: [text, parts]
+          properties:
+            text: { type: string, description: "The lines, newline-terminated, for a client that only prints them." }
+            parts:
+              type: array
+              items:
+                type: object
+                required: [step, text]
+                properties:
+                  step: { type: string, enum: [init, clone, install, build, compile, deploy], description: "The step the line belongs to." }
+                  text: { type: string }
+    BuildEventDone:
+      description: "Once, when the build ended: the final build object. The stream then ends."
+      type: object
+      required: [event, data]
+      properties:
+        event: { type: string, const: done, enum: [done] }
+        id: { type: string, description: "The stream's last `id:`, as an SSE client keeps it. Present once a `log` message has set it." }
+        data: { $ref: "#/components/schemas/Build" }
+    BuildEventError:
+      description: "The stream could not go on (no such build, or a failure on the server); it then ends."
+      type: object
+      required: [event, data]
+      properties:
+        event: { type: string, const: error, enum: [error] }
+        id: { type: string, description: "The stream's last `id:`, as an SSE client keeps it. Present once a `log` message has set it." }
+        data:
+          type: object
+          required: [error]
+          properties:
+            error: { type: string }
     BuildSpec:
       description: "The `spec` of a build request. Same as an app spec, without `module`, `secrets` and `secrets_patch`."
       allOf:
@@ -3056,6 +3177,7 @@ components:
       properties:
         id: { type: string, format: uuid }
         project: { type: string }
+        warnings: { type: array, items: { $ref: "#/components/schemas/Warning" }, description: "Only in the reply to `POST /v1/apps/{project}/builds`: the app name has storage left by a deleted app of the same team and name, and the build reattaches it (`reused-name-storage`)." }
         state: { type: string, enum: [queued, building, ready, failed, canceled] }
         cached: { type: boolean, description: "True when the result came from an identical earlier build." }
         position: { type: [integer, "null"], description: "Place in the queue while `queued`." }
