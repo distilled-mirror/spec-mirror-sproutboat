@@ -1086,7 +1086,7 @@ paths:
         "503": { $ref: "#/components/responses/UnavailableData" }
         "504": { $ref: "#/components/responses/GatewayTimeout" }
         "507": { $ref: "#/components/responses/InsufficientStorage" }
-  /v1/apps/{project}/r2/{bucket}/objects/{key}:
+  /v1/apps/{project}/r2/{bucket}/objects:
     parameters:
       - $ref: "#/components/parameters/project"
       - name: bucket
@@ -1095,16 +1095,13 @@ paths:
         description: "The R2 binding name from the app's config, for example `FILES`."
         schema: { type: string }
       - name: key
-        in: path
+        in: query
         required: true
         description: |
-          The object key, the rest of the path after `/objects/`. It spans path segments: each `/` in the key is a literal `/` in
-          the URL (`assets/logo.png` is `/objects/assets/logo.png`), and every segment is percent-encoded on its own. A key is 1 to
-          1024 bytes of UTF-8 with no control character, backslash, empty segment or `.` or `..` segment; a percent-encoded dot,
-          slash or backslash in the path is refused (400 `invalid`, `path: key`). OpenAPI has no way to mark a path parameter as
-          spanning segments (`allowReserved` is formally for query parameters); a generator that does not read it as such needs a
-          rest-of-path label (`{key+}`) for this one parameter.
-        allowReserved: true
+          The object key, URL-encoded as one query value (standard form encoding: for example `assets/logo.png` is
+          `assets%2Flogo.png`, a space is `%20` or `+`, and a literal `+` is `%2B`). The key is opaque, not a path: 1 to 1024
+          bytes of UTF-8 with no control character, backslash, empty segment or `.` or `..` segment. A refused key is 400
+          `invalid`, `path: key`.
         schema: { type: string, minLength: 1, examples: ["assets/logo.png"] }
     get:
       operationId: getR2Object
