@@ -71,8 +71,15 @@ info:
     (`reason: forbidden`, `need`), may not use a route (`host-not-yours`) or is over a quota, 404 not found (another
     team's app is also 404), 409 conflict, 411 a chunked upload without a declared length, 413 too large (`too-large`,
     on JSON bodies as well: 256 KiB, or 1 MiB for specs, builds, secrets and route edits), 422 a D1 statement over the
-    host's memory, 429 limited, 502 the host agent misbehaved, 503 temporarily unavailable, 504 the host timed out,
+    host's memory, 429 limited, 502 the host agent misbehaved (`write-unknown`: a D1 query with `data:write` may have
+    run and its result cannot be handed back), 503 temporarily unavailable, 504 the host timed out,
     507 an app's storage on its host is full.
+
+    Retrying: an error schema that carries `x-retryable: true` may be sent again unchanged, after `Retry-After` when the
+    answer has one. Nothing was applied, or a second run leaves the same state as the first. An error without the
+    mark is not for a blind retry: change the request, wait for a quota, or, on 502 `write-unknown` and 504
+    `timeout`, read what was applied first. The mark is on the schema of each `reason`, because one response can
+    list several.
 
     Free alpha quotas apply per team (one team per user, and a team's URL name, its slug, never changes): apps per team,
     what an app may ask for in `limits` (memory, storage, CPU time, wall time, request rate, binding operations), builds
@@ -1037,7 +1044,10 @@ paths:
         read-only (a write is refused); changing data needs `data:write`. Up to 100 statements, 4 MiB of SQL, 100 bound
         parameters per statement. `transaction` defaults to true (all or nothing). A first-filter guard refuses
         `ATTACH`, `PRAGMA` (except introspection), `load_extension` and transaction control. This route is audited
-        (no SQL text is stored) and counts against the data-route limits.
+        (no SQL text is stored) and counts against the data-route limits. A key with `data:write` never gets an
+        answer that is safe to repeat once the host may have run the statements: where another route says 502
+        `agent-error`, or 503 after the request left, this one says 502 `write-unknown` with `committed` (`unknown`
+        or `yes`). Read the data before sending the statements again.
       x-sproutboat-permission: "data:read"
       requestBody:
         required: true
@@ -1082,7 +1092,7 @@ paths:
         "413": { $ref: "#/components/responses/TooLargeQuery" }
         "422": { $ref: "#/components/responses/Unprocessable" }
         "429": { $ref: "#/components/responses/LimitedData" }
-        "502": { $ref: "#/components/responses/BadGateway" }
+        "502": { $ref: "#/components/responses/BadGatewayQuery" }
         "503": { $ref: "#/components/responses/UnavailableData" }
         "504": { $ref: "#/components/responses/GatewayTimeout" }
         "507": { $ref: "#/components/responses/InsufficientStorage" }
@@ -2096,10 +2106,23 @@ components:
                 key-rate-limited: "#/components/schemas/ErrorKeyRateLimited"
                 rate: "#/components/schemas/ErrorRate"
     BadGateway:
-      description: "The host agent answered something the Cloud could not handle (`reason: agent-error`)."
+      description: "The host agent answered something the Cloud could not handle (`reason: agent-error`). Safe to send again: the operations that answer it read, or put or delete one R2 object, which a second run leaves the same."
       content:
         application/json:
           schema: { $ref: "#/components/schemas/ErrorAgentError" }
+    BadGatewayQuery:
+      description: "The host agent answered something the Cloud could not handle, or the result of the query could not be handed back. For a key with only `data:read` it is `agent-error` (the database was opened read-only, so nothing was written; safe to send again). For a key with `data:write` it is `write-unknown`: the statements may have run, or did (`committed`). Read the data before sending them again."
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/ErrorAgentError"
+              - $ref: "#/components/schemas/ErrorWriteUnknown"
+            discriminator:
+              propertyName: reason
+              mapping:
+                agent-error: "#/components/schemas/ErrorAgentError"
+                write-unknown: "#/components/schemas/ErrorWriteUnknown"
     UnavailableBuild:
       description: "Builds are not available right now: `builds-disabled` (this Cloud does not build), `no-builder` (none is ready; retry in a few minutes) or `no-bundle-builder` (none can take a bundle yet; retry in a few minutes)."
       content:
@@ -2262,7 +2285,7 @@ components:
         expected: { $ref: "#/components/schemas/DnsTxtRecord" }
         detail: { type: string, description: "What the resolvers answered." }
     ErrorTxtUnconfirmed:
-      description: "Verification: the lookup could not be confirmed (a resolver failed or the two disagree). Try again after the cooldown."
+      description: "Verification: the lookup could not be confirmed (a resolver failed or the two disagree). Check again once DNS has settled, not sooner than the cooldown."
       type: object
       required: [error, reason, expected, detail]
       properties:
@@ -2457,7 +2480,8 @@ components:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: host-claimed, enum: [host-claimed] }
     ErrorClaimChanged:
-      description: "The claim changed while it was being checked. Try again."
+      description: "The claim changed while it was being checked. Nothing was changed; try again."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
@@ -2507,6 +2531,7 @@ components:
         reason: { type: string, const: memory-limit, enum: [memory-limit] }
     ErrorKeyRateLimited:
       description: "The key is over its requests a minute (600, or 2,000 with `app:write`)."
+      x-retryable: true
       type: object
       required: [error, reason, retry_after_s]
       properties:
@@ -2515,6 +2540,7 @@ components:
         retry_after_s: { type: integer, description: "Seconds to wait; also the `Retry-After` header." }
     ErrorRate:
       description: "Data routes: the team has too many requests in flight or an empty bucket. Note the field name: `retry_after`, without `_s`."
+      x-retryable: true
       type: object
       required: [error, reason, retry_after]
       properties:
@@ -2532,7 +2558,8 @@ components:
         used: { type: integer }
         retry_after_s: { type: integer, description: "Until the next slot opens; also the `Retry-After` header." }
     ErrorTeamQueueFull:
-      description: "The team already has 3 builds queued or running. Wait for one to finish."
+      description: "The team already has 3 builds queued or running. No build was created; send it again when one has finished."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
@@ -2549,7 +2576,8 @@ components:
         used: { type: integer }
         retry_after_s: { type: integer, description: "Until the next slot opens; also the `Retry-After` header." }
     ErrorQueueFull:
-      description: "The platform-wide build queue is full."
+      description: "The platform-wide build queue is full. No build was created; send it again after `retry_after_s`."
+      x-retryable: true
       type: object
       required: [error, reason, queue_length, drain_s, retry_after_s]
       properties:
@@ -2571,6 +2599,7 @@ components:
         retry_after_s: { type: integer, description: "Also the `Retry-After` header." }
     ErrorUploadRate:
       description: "Too many uploads from this team a minute (per team, not per key). Note the field name: `retry_after`, without `_s`."
+      x-retryable: true
       type: object
       required: [error, reason, retry_after]
       properties:
@@ -2578,7 +2607,8 @@ components:
         reason: { type: string, const: upload-rate, enum: [upload-rate] }
         retry_after: { type: integer, description: "Seconds to wait; also the `Retry-After` header." }
     ErrorBusy:
-      description: "Uploads: too many large uploads in flight at once on this API process (429), or the host is busy with the app's data (503). Retry shortly."
+      description: "Uploads: too many large uploads in flight at once on this API process (429), or the host is busy with the app's data (503). Retry shortly. Sending the request again is safe: on a D1 query nothing was committed (a key with `data:write` and `transaction: false`, where earlier statements may have been, gets 502 `write-unknown` instead)."
+      x-retryable: true
       type: object
       required: [error, reason, retry_after]
       properties:
@@ -2593,7 +2623,8 @@ components:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: domain-limit, enum: [domain-limit] }
     ErrorVerifyCooldown:
-      description: "One check per domain every 10 seconds."
+      description: "One check per domain every 10 seconds. Nothing was checked; send it again after `retry_after_s`."
+      x-retryable: true
       type: object
       required: [error, reason, retry_after_s]
       properties:
@@ -2609,14 +2640,24 @@ components:
         reason: { type: string, const: verify-cap, enum: [verify-cap] }
         retry_after_s: { type: integer }
     ErrorAgentError:
-      description: "The host agent answered something the Cloud could not handle. Retry; report it if it persists."
+      description: "The host agent answered something the Cloud could not handle. Retry; report it if it persists. Sending the same request again is safe: a read changes nothing, an R2 put or delete that was already applied leaves the same object, and a D1 query that may have written answers `write-unknown` instead."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: agent-error, enum: [agent-error] }
+    ErrorWriteUnknown:
+      description: "A D1 query sent with `data:write` may have run on the host, and its result cannot be handed back. `committed` is `unknown` when nothing says whether the statements were committed: the host agent failed (`agent-error` elsewhere), its answer was lost on the way (503 `host-unavailable` elsewhere), the host was busy during a request with `transaction: false` (503 `busy` elsewhere), or the Cloud failed by itself after it asked the host (a plain 500 elsewhere). It is `yes` when the host ran them and the audit log could not record the outcome (503 `audit-unavailable` elsewhere), so the result is withheld. Never send the statements again on this answer without reading the data first."
+      type: object
+      required: [error, reason, committed]
+      properties:
+        error: { type: string, description: "A message for people. Do not parse it." }
+        reason: { type: string, const: write-unknown, enum: [write-unknown] }
+        committed: { type: string, enum: [unknown, "yes"] }
     ErrorTailViewers:
       description: "Too many live tails: 5 per app, 10 per team, a bounded number per host and per API process. Close one, or retry after `retry_after` seconds."
+      x-retryable: true
       type: object
       required: [error, reason, scope, retry_after]
       properties:
@@ -2626,13 +2667,15 @@ components:
         retry_after: { type: integer, description: "Seconds to wait; also the `Retry-After` header." }
     ErrorAppNotReady:
       description: "The app exists but its host is not running it yet (a deploy that has not been applied). Retry in a few minutes."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
         error: { type: string, description: "A message for people. Do not parse it." }
         reason: { type: string, const: app-not-ready, enum: [app-not-ready] }
     ErrorHostUnavailable:
-      description: "The host that holds the app is not reachable or not ready right now. Retry in a few minutes."
+      description: "The host that holds the app is not reachable or not ready right now. Retry in a few minutes. Sending the request again is safe: a D1 query with `data:write` whose answer was lost on the way gets 502 `write-unknown` instead."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
@@ -2640,6 +2683,7 @@ components:
         reason: { type: string, const: host-unavailable, enum: [host-unavailable] }
     ErrorSourceStoreUnavailable:
       description: "The object store did not confirm the upload, so nothing was saved. Send it again after `Retry-After`."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
@@ -2647,7 +2691,8 @@ components:
         reason: { type: string, const: source-store-unavailable, enum: [source-store-unavailable] }
         retry_after_s: { type: integer }
     ErrorAuditUnavailable:
-      description: "The audit log could not record the request, so nothing was served. Retry shortly."
+      description: "The audit log could not record the request, so its result was not served. Retry shortly. Sending the request again is safe: a D1 query with `data:write` that the host was already asked to run gets 502 `write-unknown` instead."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
@@ -2662,6 +2707,7 @@ components:
         reason: { type: string, const: builds-disabled, enum: [builds-disabled] }
     ErrorNoBuilder:
       description: "No builder is ready. Retry in a few minutes."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
@@ -2693,6 +2739,7 @@ components:
         path: { type: string }
     ErrorNoBundleBuilder:
       description: "No builder can take a bundle build right now. Retry in a few minutes."
+      x-retryable: true
       type: object
       required: [error, reason]
       properties:
